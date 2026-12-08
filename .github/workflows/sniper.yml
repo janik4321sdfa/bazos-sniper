@@ -23,11 +23,22 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests
-      - name: Run sniper loop (~55 min)
+      - name: Run sniper v2 loop (~55 min)
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           LOOP_MINUTES: "55"
-          POLL_SEC: "150"
+          POLL_SEC: "120"
+          ENABLE_DEALS: "1"
+          ENABLE_FREE_PRAHA: "1"
+          MAX_ASK: "3500"
+          MIN_ASK: "300"
+          MIN_PROFIT: "450"
+          MIN_ROI: "0.25"
+          MIN_COMPS: "10"
+          MAX_IQR_RATIO: "0.45"
+          EXIT_QUANTILE: "0.25"
+          SEED_PAGES: "15"
+          PASS_PAGES: "8"
         run: python sniper/sniper.py
       - name: Save state
         if: always()

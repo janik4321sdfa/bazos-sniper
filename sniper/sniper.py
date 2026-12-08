@@ -1,14 +1,21 @@
-"""Bazos Sniper - paper-trading deal finder.
+"""Bazos Sniper v2 - realistic low-capital paper-trading deal finder + free Prague scanner.
 
-Runs on GitHub Actions (no PC needed). Polls Bazos.cz categories, builds a
-price database (comps) per normalized model, flags listings far below the
-median asking price, posts alerts to Discord and keeps a virtual P&L log
-(paper mode: no real money is spent).
+Runs on GitHub Actions (no PC needed).
+Two independent tracks (both toggleable via env):
+  1) Low-capital electronics deals (MAX_ASK <= 3 500 Kc by default):
+     - Builds clean price comps per strict model key (RAM/SSD, VRAM, body-only, no accessories/bundles).
+     - Estimates resale exit conservatively at P25 (25th percentile) instead of asking median.
+     - Hard-blocks damage, pickup-only outside Prague, noisy models (high IQR), and scam signals.
+     - Tracks disappearance speed (<= 2 h and <= 24 h) as the real market validation metric.
+  2) Zero-capital Prague "Daruji / za odvoz" track (0 Kc capital risk).
+
+Paper mode only: nothing is bought.
 """
 from __future__ import annotations
 
 import html
 import json
+import math
 import os
 import re
 import statistics
@@ -24,53 +31,122 @@ DATA = ROOT / "data"
 STATE_PATH = DATA / "state.json"
 COMPS_PATH = DATA / "comps.json"
 TRADES_PATH = DATA / "trades.json"
+FREE_PATH = DATA / "free.json"
+
+SCHEMA_VERSION = 2
 
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK", "").strip()
 LOOP_MINUTES = float(os.environ.get("LOOP_MINUTES", "0"))  # 0 = single pass
 POLL_SEC = int(os.environ.get("POLL_SEC", "180"))
 DRY = os.environ.get("DRY_RUN") == "1"
 
+# ---- strategy parameters (env-configurable, low-capital defaults) -----------
+ENABLE_DEALS = os.environ.get("ENABLE_DEALS", "1") == "1"
+ENABLE_FREE_PRAHA = os.environ.get("ENABLE_FREE_PRAHA", "1") == "1"
+
+MIN_ASK = int(os.environ.get("MIN_ASK", "300"))          # ignore symbolic 1-299 Kc ads
+MAX_ASK = int(os.environ.get("MAX_ASK", "3500"))         # hard capital cap per item
+MIN_COMPS = int(os.environ.get("MIN_COMPS", "10"))       # minimum clean comps per model
+MAX_IQR_RATIO = float(os.environ.get("MAX_IQR_RATIO", "0.45"))  # (P75-P25)/median max spread
+MAX_RATIO = float(os.environ.get("MAX_RATIO", "0.80"))   # ask <= 80 % of median
+MIN_RATIO = float(os.environ.get("MIN_RATIO", "0.50"))   # below 50 % of median = scam/broken/accessory
+EXIT_QUANTILE = float(os.environ.get("EXIT_QUANTILE", "0.25"))  # conservative resale = P25
+SELL_FEE = float(os.environ.get("SELL_FEE", "0.06"))     # Aukro / marketplace fee (~6 %)
+SHIP_COST = int(os.environ.get("SHIP_COST", "150"))      # shipping in + out (Zasilkovna)
+SHIP_PRAGUE = int(os.environ.get("SHIP_PRAGUE", "80"))   # local pickup in Prague + shipping out
+MIN_PROFIT = int(os.environ.get("MIN_PROFIT", "450"))    # Kc minimum net profit
+MIN_ROI = float(os.environ.get("MIN_ROI", "0.25"))       # minimum 25 % ROI on ask
+
+COMPS_MAX_AGE_D = 45
+COMPS_MAX_PER_KEY = 400
+TRACK_DAYS = 7
+SEED_PAGES = int(os.environ.get("SEED_PAGES", "15"))
+PASS_PAGES = int(os.environ.get("PASS_PAGES", "8"))
+
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 S = requests.Session()
 S.headers.update({"User-Agent": UA, "Accept-Language": "cs-CZ,cs;q=0.9"})
 
-# ---- strategy parameters (paper mode) --------------------------------------
-MIN_COMPS = 6            # need at least this many comparable listings
-MAX_RATIO = 0.78         # ask must be <= 78 % of median ask
-MIN_RATIO = 0.45         # below 45 % of median = accessory / scam / broken
-EXIT_FACTOR = 0.92       # expected real sale price = 92 % of median ask
-SELL_FEE = 0.06          # marketplace fee when reselling (Aukro ~5.5-7.5 %)
-SHIP_COST = 150          # Kc, shipping in + out (Zasilkovna)
-MIN_PROFIT = 1500        # Kc, minimum estimated profit to alert
-COMPS_MAX_AGE_D = 45
-COMPS_MAX_PER_KEY = 400
-TRACK_DAYS = 7
-SEED_PAGES = 30
-PASS_PAGES = 12
-
 CATEGORIES = [
     ("mobil", "apple", "iphone"),
+    ("mobil", "smartwatch", "watch"),
+    ("elektro", "sluchatka", "audio"),
     ("pc", "playstation", "console"),
-    ("pc", "notebook", "macbook"),
-    ("pc", "graficka", "gpu"),
     ("pc", "pamet", "ram"),
+    ("pc", "graficka", "gpu"),
+    ("pc", "notebook", "macbook"),
     ("foto", "digitalni", "camera"),
     ("foto", "zrcadlovky", "camera"),
+    ("foto", "objektivy", "lens"),
 ]
 
+FREE_SUBS = ["pc", "elektro", "hudba", "sport"]
+
+# ---- filters ----------------------------------------------------------------
 BAD_TITLE = re.compile(
-    r"koup[ií]m|sh[aá]n[ií]m|vym[eě]n[ií]m|v[yý]m[eě]n[ay]|pron[aá]jem|pronaj|"
-    r"na d[ií]ly|nefunk[cč]n|rozbit|praskl|icloud|blokovan|zablokovan|"
-    r"pouze (kryt|obal|krabic)|krabice od|n[aá]hradn[ií]|\bkryt\b|\bobal\b",
-    re.I)
+    r"koup[ií]m|sh[aá]n[ií]m|vym[eě]n[ií]m|v[yý]m[eě]n[ay]|pron[aá]jem|pronaj|p[uů]j[cč]|"
+    r"na d[ií]ly|nefunk[cč]n|rozbit|praskl|po[sš]kozen|vadn[yýeéaá]|z[aá]vad|"
+    r"icloud|blokovan|zablokovan|mdm|bypass|na sou[cč][aá]stk|"
+    r"pouze (kryt|obal|krabic|pouzdro|nab[ií]je[cč]|lev[eéaá]|prav[eéaá])|"
+    r"samotn[eéaá] (krabi[cč]k|pouzdro|lev[eéaá]|prav[eéaá]|sluch[aá]t)|"
+    r"krabice od|pr[aá]zdn[aá] krabic|n[aá]hradn[ií]|"
+    r"\b(kryt|obal|pouzdro|sklo|f[oó]li[ei]|kabel|nab[ií]je[cč]k[auy]?|adapt[eé]r|"
+    r"[rř]em[ií]n(?:ek|ky|k[uů]|kem)|p[aá]s(?:ek|ky|k[uů])|tah\b|n[aá]u[sš]n[ií]k|stojan|stoj[aá]nek|dr[zž][aá]k|"
+    r"bra[sš]n[au]|batoh|stativ|clon[au]|krytk[au]|redukc[ei]|extender|dokovac[ií]|"
+    r"replika|kopie|neorig|pad[eě]lek|fake|1:1|klon)\b",
+    re.I,
+)
+
 DAMAGE = re.compile(
-    r"praskl|rozbit|nefunk|vadn|po[sš]kozen|nejde |nefunguje|icloud|blokac|"
-    r"z[aá]vad|vym[eě]n[eě]n[yý] displej|neorig|kopie|replika",
-    re.I)
-SHIPS = re.compile(r"z[aá]silkovn|bal[ií]kovn|po[sš]lu|za[sš]lu|zasl[aá]n|"
-                   r"odesl|po[sš]tou|dob[ií]rk|ppl|dpd|z-?box|alzabox", re.I)
-PICKUP_ONLY = re.compile(r"pouze osobn|jen osobn|nepos[ií]l[aá]m|nezas[ií]l[aá]m", re.I)
+    r"praskl|rozbit|nefunk[cč]|vadn|po[sš]kozen|nejde |nefunguje|icloud|blokac|"
+    r"zablokov|z[aá]vad|vym[eě]n[eě]n[yý] displej|neorig|kopie|replika|pad[eě]lek|fake|1:1|"
+    r"na d[ií]ly|na opravu|vyp[aá]len[yý]|flek na displej|pruhy na displej|mrtv[yý] pixel|"
+    r"baterie\s*(?:pod\s*7\d|6\d|5\d|ko|mrtv|[sš]patn)|ne[cč]te|nenab[ií]j[ií]|"
+    r"drift|p[rř]eh[rř][ií]v[aá]|artefakt|bez (?:nab[ií]jec[ií]ho )?pouzdra|jen (?:lev[eé]|prav[eé])",
+    re.I,
+)
+
+SCAM_TEXT = re.compile(
+    r"poz[uů]stalost|ze sb[ií]rk|jen\s+e-?mail|pouze\s+e-?mail|pi[sš]te\s+(?:jen|pouze)\s+(?:na\s+)?e-?mail|"
+    r"kontakt\s+(?:jen|pouze)\s+(?:na\s+)?e-?mail|[cč][ií]slo\s+(?:je\s+)?(?:smy[sš]len|neplatn|fale[sš]n)|"
+    r"telefon\s+(?:je\s+)?(?:smy[sš]len|neplatn)|z[aá]loh[au]\s+p[rř]edem|platb[au]\s+p[rř]edem|"
+    r"kur[yý]r\s+vyzvedne|dpd\s+kur[yý]r|z[aá]silkovn[au]\s+kur[yý]r|"
+    r"nevy[zž][aá]dan[yý]\s+d[aá]rek.*nerozbalen|vyhr[aá]l\s+jsem.*nerozbalen",
+    re.I,
+)
+
+SHIPS = re.compile(
+    r"z[aá]silkovn|bal[ií]kovn|po[sš]lu|za[sš]lu|zasl[aá]n|odesl|po[sš]tou|dob[ií]rk|ppl|dpd|z-?box|alzabox",
+    re.I,
+)
+PICKUP_ONLY = re.compile(r"pouze osobn|jen osobn|nepos[ií]l[aá]m|nezas[ií]l[aá]m|pouze p[rř]ed[aá]n", re.I)
+PRAGUE_LOC = re.compile(r"\bpraha\b|\bpraze\b", re.I)
+
+BUNDLE_CONSOLE = re.compile(
+    r"\+\s*(?:[2-9]|\d{2})\s*h(?:er|ry)|(?:\b[3-9]|\b\d{2})\s*h(?:er|ry)|"
+    r"\+\s*(?:2|3|4)\s*ovlada|s\s+(?:2|3|4)\s*ovlada|s\s+p[rř][ií]slu[sš]enstv[ií]m|"
+    r"bal[ií][cč]ek\s+her|komplet\s+s\s+hrami|\+\s*vr\b|\+\s*volant",
+    re.I,
+)
+
+FREE_BAD = re.compile(
+    r"rozbit|nefunk[cč]|na d[ií]ly|po[sš]kozen|praskl|vyhozen|krabic[ei]|obal[yu]?|"
+    r"kazet|vhs|crt|tisk[aá]rn.*inkoust|inkoustov|deskjet|officejet|ko[tť][aá]tk|mor[cč]|pes|ko[cč]k|"
+    r"sk[rř][ií][nň]|seda[cč]k|gau[cč]|postel|matrac|oble[cč]|boty|ply[sš]|ko[cč][aá]r|vani[cč]k|"
+    r"autoseda[cč]k|smet[ií]|su[tť]|hl[ií]n|d[rř]evo|palet|okn[oa]|dve[rř]e|koberc|lino|"
+    r"koup[ií]m|sh[aá]n[ií]m|popt[aá]v|cd/dvd|obaly na cd",
+    re.I,
+)
+FREE_GOOD = re.compile(
+    r"\b(monitor|notebook|laptop|po[cč][ií]ta[cč]|pc\b|router|switch|kl[aá]vesnic|my[sš]\b|"
+    r"repro|reproduktor|zesilova[cč]|receiver|gramofon|kytar|kl[aá]vesy|piano|keyboard|"
+    r"k[aá]vovar|mikrovlnk|kolo\b|kolob[eě][zž]k|brusle|[cč]ink|lego|laserov|kamera|"
+    r"fo[tť][aá]k|fotoapar[aá]t|objektiv|sluch[aá]tk|konzol|playstation|xbox|nintendo|"
+    r"ovlada[cč]|dyson|vysava[cč]|tablet|ipad|iphone|mobil|projektor|scanner|skener|"
+    r"grafick|ram\b|ssd\b|disk\b|zdroj\b|case\b|k[rř]eslo|kancel[aá][rř]sk)\b",
+    re.I,
+)
 
 
 def now() -> datetime:
@@ -87,8 +163,7 @@ def load(path: Path, default):
 def save(path: Path, obj) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")),
-                   encoding="utf-8")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     tmp.replace(path)
 
 
@@ -100,13 +175,13 @@ def parse_price(s: str | None) -> int | None:
     if not d:
         return None
     v = int(d)
-    return v if 500 <= v <= 400000 else None
+    return v if MIN_ASK <= v <= 400000 else None
 
 
 def parse_list(text: str, sub: str) -> list[dict]:
     out = []
     for blk in text.split('<div class="inzeraty inzeratyflex">')[1:]:
-        m = re.search(r'href="(/inzerat/(\d+)/[^"]*)"', blk)
+        m = re.search(r'href="(?:https?://[a-z]+\.bazos\.cz)?(/inzerat/(\d+)/[^"]*)"', blk)
         if not m:
             continue
         ti = re.search(r"<h2 class=nadpis><a [^>]*>(.*?)</a>", blk, re.S)
@@ -114,11 +189,13 @@ def parse_list(text: str, sub: str) -> list[dict]:
         lo = re.search(r'<div class="inzeratylok">(.*?)<br>', blk, re.S)
         im = re.search(r'<img src="([^"]+)"', blk)
         ds = re.search(r"<div class=popis>(.*?)</div>", blk, re.S)
+        raw_price = html.unescape(pr.group(1)).strip() if pr else ""
         out.append({
             "id": int(m.group(2)),
             "url": f"https://{sub}.bazos.cz{m.group(1)}",
             "title": html.unescape(re.sub("<[^>]+>", "", ti.group(1))).strip() if ti else "",
-            "price": parse_price(pr.group(1) if pr else None),
+            "price": parse_price(raw_price),
+            "price_raw": raw_price,
             "loc": html.unescape(lo.group(1).strip()) if lo else "",
             "img": im.group(1) if im else None,
             "desc": html.unescape(re.sub("<[^>]+>", " ", ds.group(1))).strip()[:400] if ds else "",
@@ -142,39 +219,92 @@ def fetch(url: str, tries: int = 3) -> requests.Response | None:
 def fetch_page(sub: str, cat: str, offset: int) -> list[dict] | None:
     url = f"https://{sub}.bazos.cz/{cat}/" + (f"{offset}/" if offset else "")
     r = fetch(url)
-    time.sleep(1.2)
+    time.sleep(1.0)
     if r is None or r.status_code != 200:
         return None
     return parse_list(r.text, sub)
 
 
-# ---- model normalization ----------------------------------------------------
+def fetch_free_page(sub: str) -> list[dict] | None:
+    url = (f"https://{sub}.bazos.cz/?hledat=daruji&rubriky={sub}"
+           "&hlokalita=11000&humkreis=15&cenaod=&cenado=&Submit=Hledat")
+    r = fetch(url)
+    time.sleep(1.0)
+    if r is None or r.status_code != 200:
+        return None
+    return parse_list(r.text, sub)
+
+
+# ---- strict model normalization ---------------------------------------------
 def _storage(t: str) -> str | None:
-    m = re.search(r"\b(1|2)\s*tb\b", t)
+    m = re.search(r"\b(1|2|4)\s*tb\b", t)
     if m:
         return f"{m.group(1)}tb"
     m = re.search(r"\b(64|128|256|512)\s*gb?\b", t)
     return f"{m.group(1)}gb" if m else None
 
 
+def _mb_ram_ssd(text: str) -> tuple[str, str] | None:
+    # Match "8/256", "16 / 512", "8GB/256GB", "16GB RAM 512GB SSD", "16GB 1TB"
+    m = re.search(r"\b(8|16|18|24|32|36|48|64)\s*(?:gb)?\s*/\s*(256|512|1|2)\s*(tb|gb)?\b", text)
+    if m:
+        ram = f"{m.group(1)}g"
+        ssd_num, unit = m.group(2), m.group(3)
+        ssd = f"{ssd_num}tb" if (unit == "tb" or ssd_num in ("1", "2")) else f"{ssd_num}gb"
+        return ram, ssd
+    rm = re.search(r"\b(8|16|18|24|32|36|48|64)\s*gb\s*(?:ram|pam[eě][tť]|unified)?\b", text)
+    sm = re.search(r"\b(256|512)\s*gb\s*(?:ssd)?\b|\b(1|2|4)\s*tb\s*(?:ssd)?\b", text)
+    if rm and sm:
+        ram = f"{rm.group(1)}g"
+        ssd = f"{sm.group(1)}gb" if sm.group(1) else f"{sm.group(2)}tb"
+        return ram, ssd
+    return None
+
+
+def _gpu_vram(text: str) -> str | None:
+    m = re.search(r"\b(6|8|10|12|16|20|24|32)\s*gb\b", text)
+    return f"{m.group(1)}gb" if m else None
+
+
+# GPUs that exist in materially different VRAM tiers
+MULTI_VRAM_GPUS = {
+    "rtx3060", "rtx3080", "rtx4060ti", "rtx5060ti", "rtx4070ti",
+    "rx6700", "rx7600", "rx9060xt", "rtx2060",
+}
+
+
 def model_key(kind: str, title: str, desc: str = "") -> str | None:
     t = " " + title.lower().replace("\u00a0", " ") + " "
     d = " " + desc.lower().replace("\u00a0", " ") + " "
-    if BAD_TITLE.search(t):
+    both = t + " " + d
+    if BAD_TITLE.search(t) or DAMAGE.search(t):
         return None
+
     if kind == "iphone":
         m = re.search(r"iphone\s*(1[1-9]|air|se)\s*(pro\s*max|pro|plus|max|mini|e)?\b", t)
         if not m:
             return None
         gen, var = m.group(1), re.sub(r"\s+", "", m.group(2) or "")
+        if gen == "se":
+            g2 = re.search(r"\b(2020|2022|2\.?\s*gen|3\.?\s*gen)\b", both)
+            if not g2:
+                return None
+            var = "2022" if ("2022" in g2.group(1) or "3" in g2.group(1)) else "2020"
         st = _storage(t) or _storage(d)
         if not st:
             return None
         return f"iphone-{gen}{('-' + var) if var else ''}-{st}"
+
     if kind == "console":
-        if re.search(r"\b(hra|hry|her|ovlada[cč]e?|dualsense|joy-?con|kamera|nab[ií]je[cč]ka|"
-                     r"stojan|kabel|sluch[aá]tka|headset|disk na|kryt|obal|skin|"
-                     r"chladi[cč]|volant|pronaj|p[uů]j[cč]en)", t):
+        if re.search(
+            r"\b(hra|hry|her|ovlada[cč]e?|dualsense|dualshock|joy-?con|kamera|nab[ií]je[cč]ka|"
+            r"stojan|kabel|sluch[aá]tka|headset|disk na|kryt|obal|skin|mechanik[au]\s+pro|"
+            r"chladi[cč]|volant|pronaj|p[uů]j[cč]en|[uú][cč]et|k[oó]d|poukaz|pouze\s+hra|"
+            r"kart[au]|pam[eě][tť]ov|ssd\s+pro|pouzdro)\b",
+            t,
+        ):
+            return None
+        if BUNDLE_CONSOLE.search(t):
             return None
         if re.search(r"steam\s*deck", t):
             st = _storage(t) or _storage(d)
@@ -189,8 +319,13 @@ def model_key(kind: str, title: str, desc: str = "") -> str | None:
             var = "pro" if re.search(r"\bpro\b", t) else ("slim" if "slim" in t else "fat")
             dig = "digital" if re.search(r"digit|bez mechaniky", t) else "disc"
             return f"ps5-{var}-{dig}"
+        if re.search(r"\bps\s*4\b|playstation\s*4", t):
+            if re.search(r"\bvr\b|psvr", t):
+                return None
+            var = "pro" if re.search(r"\bpro\b", t) else ("slim" if "slim" in t else "fat")
+            return f"ps4-{var}"
         if re.search(r"switch", t):
-            if re.search(r"switch\s*2", t):
+            if re.search(r"switch\s*2\b", t):
                 return "switch-2"
             if "oled" in t:
                 return "switch-oled"
@@ -198,90 +333,229 @@ def model_key(kind: str, title: str, desc: str = "") -> str | None:
                 return "switch-lite"
             return None
         return None
+
     if kind == "macbook":
         m = re.search(r"macbook\s*(air|pro)", t)
         c = re.search(r"\bm([1-5])\s*(pro|max)?\b", t)
         if not (m and c):
             return None
+        cfg = _mb_ram_ssd(both)
+        if not cfg:
+            return None  # mandatory RAM+SSD to avoid mixing 8/256 with 16/512
         size = re.search(r"\b(13|14|15|16)[\"”',. ]", t)
-        return f"mb-{m.group(1)}-m{c.group(1)}{c.group(2) or ''}-{size.group(1) if size else 'x'}"
+        return f"mb-{m.group(1)}-m{c.group(1)}{c.group(2) or ''}-{size.group(1) if size else 'x'}-{cfg[0]}-{cfg[1]}"
+
     if kind == "gpu":
-        if re.search(r"notebook|laptop|sestav|po[cč][ií]ta[cč]|\bpc\b", t):
+        if re.search(r"notebook|laptop|sestav|po[cč][ií]ta[cč]|\bpc\b|vodn[ií]\s*blok|backplate|ventil[aá]tor|chladi[cč]", t):
             return None
-        m = re.search(r"\brtx\s*(\d{4})\s*(ti\s*super|ti|super)?", t)
+        base = None
+        m = re.search(r"\brtx\s*(\d{4})\s*(ti\s*super|ti|super)?\b", t)
         if m:
-            return f"rtx{m.group(1)}{re.sub(r'\s+', '', m.group(2) or '')}"
-        m = re.search(r"\brx\s*(\d{4})\s*(xtx|xt|gre)?", t)
-        if m:
-            return f"rx{m.group(1)}{m.group(2) or ''}"
-        return None
-    if kind == "ram":
-        if re.search(r"sestav|po[cč][ií]ta[cč]|\bpc\b|notebook|z[aá]kladn[ií] deska|procesor", t):
-            return None
-        g = re.search(r"ddr\s*([45])", t)
-        if not g or re.search(r"notebook|so-?dimm|sodimm", t):
-            return None
-        m = re.search(r"(\d)\s*x\s*(\d{1,2})\s*gb", t)
-        if m:
-            tot = int(m.group(1)) * int(m.group(2))
+            base = f"rtx{m.group(1)}{re.sub(r'\s+', '', m.group(2) or '')}"
         else:
-            m = re.search(r"\b(16|32|48|64|96|128)\s*gb", t)
-            if not m:
+            m = re.search(r"\brx\s*(\d{4})\s*(xtx|xt|gre)?\b", t)
+            if m:
+                base = f"rx{m.group(1)}{m.group(2) or ''}"
+        if not base:
+            return None
+        if base in MULTI_VRAM_GPUS:
+            vr = _gpu_vram(both)
+            if not vr:
                 return None
-            tot = int(m.group(1))
-        return f"ddr{g.group(1)}-{tot}gb"
+            return f"{base}-{vr}"
+        return base
+
+    if kind == "ram":
+        if re.search(r"sestav|po[cč][ií]ta[cč]|\bpc\b|notebook|laptop|z[aá]kladn[ií] deska|procesor|cpu\b|"
+                     r"so-?dimm|sodimm|\becc\b|server|rdimm|lrdimm|registered|macbook|imac", both):
+            return None
+        g = re.search(r"ddr\s*([45])\b", t)
+        if not g:
+            return None
+        m = re.search(r"([124])\s*x\s*(\d{1,2})\s*gb", both)
+        if m:
+            cnt, each = int(m.group(1)), int(m.group(2))
+            tot = cnt * each
+            if tot not in (8, 16, 32, 48, 64, 96, 128):
+                return None
+            return f"ddr{g.group(1)}-{cnt}x{each}gb"
+        # Without explicit kit layout, require unambiguous 1-stick or skip to avoid mixing 1x16 vs 2x8
+        m = re.search(r"\b(8|16|32)\s*gb\b", t)
+        if not m:
+            return None
+        if re.search(r"\bkit\b|set\b|p[aá]r\b|dvojice|2ks|2\s*ks|2\s*moduly", both):
+            return None
+        return f"ddr{g.group(1)}-1x{int(m.group(1))}gb"
+
     if kind == "camera":
-        kit = "kit" if re.search(r"objektiv|\bkit\b|\+\s*\d{2}", t) else "body"
+        # Strict body-only: reject kits/bundles with unknown lenses
+        if re.search(r"objektiv|\bkit\b|\+\s*\d{2}|\b\d{2}-\d{2,3}\s*mm\b|se\s+skl|s\s+objektiv|set\b|sada\b|bateriov[yý]\s*grip", t):
+            return None
         m = re.search(r"sony\s*(?:alpha\s*)?a\s*(7c?|7r|7s|9|1|6\d00)\s*(v|iv|iii|ii|4|3|2)?\b", t)
         if m:
-            return f"sony-a{m.group(1)}{m.group(2) or ''}-{kit}"
-        m = re.search(r"fuji(?:film)?\s*x-?\s*(t|s|e|h|pro)\s*(\d{1,2})", t)
+            return f"sony-a{m.group(1)}{m.group(2) or ''}-body"
+        m = re.search(r"fuji(?:film)?\s*x-?\s*(t|s|e|h|pro)\s*(\d{1,2})\b", t)
         if m:
-            return f"fuji-x{m.group(1)}{m.group(2)}-{kit}"
-        m = re.search(r"canon\s*(?:eos\s*)?(r\d{0,2}|\d{1,2}d)\b", t)
+            return f"fuji-x{m.group(1)}{m.group(2)}-body"
+        m = re.search(r"canon\s*(?:eos\s*)?(r\d{0,2}|\d{1,4}d)\s*(mark\s*(?:ii|iii|iv|2|3|4))?\b", t)
         if m:
-            return f"canon-{m.group(1)}-{kit}"
+            mk = re.sub(r"\s+", "", m.group(2) or "")
+            return f"canon-{m.group(1)}{mk}-body"
         m = re.search(r"nikon\s*(z\s*\d{1,2}|zf|zfc|d\d{3,4})\b", t)
         if m:
-            return f"nikon-{m.group(1).replace(' ', '')}-{kit}"
+            return f"nikon-{m.group(1).replace(' ', '')}-body"
         return None
+
+    if kind == "lens":
+        if re.search(r"t[eě]lo|fotoapar[aá]t|zrcadlovk|set\b|sada\b|\+", t):
+            return None
+        if re.search(r"canon\s*ef\s*50\s*mm.*(?:1[.,]8|f/?1[.,]8)", t):
+            ver = "stm" if "stm" in t else "ii"
+            return f"canon-ef-50-18-{ver}"
+        if re.search(r"canon\s*ef\s*50\s*mm.*(?:1[.,]4|f/?1[.,]4)", t):
+            return "canon-ef-50-14"
+        if re.search(r"canon\s*rf\s*50\s*mm.*(?:1[.,]8|f/?1[.,]8)", t):
+            return "canon-rf-50-18"
+        if re.search(r"sony\s*(?:fe|e)\s*50\s*mm.*(?:1[.,]8|f/?1[.,]8)", t):
+            mount = "fe" if re.search(r"\bfe\b", t) else "e"
+            return f"sony-{mount}-50-18"
+        if re.search(r"nikon.*50\s*mm.*(?:1[.,]8|f/?1[.,]8)", t):
+            return "nikon-50-18"
+        if re.search(r"helios\s*44\s*m", t):
+            return "helios-44m"
+        return None
+
+    if kind == "audio":
+        if re.search(r"pouze\s+(?:lev|prav|krabi[cč]|pouzdro)|jen\s+(?:lev|prav|krabi[cč]|pouzdro)|"
+                     r"nab[ií]jec[ií]\s+pouzdro\s+(?:k|pro|na)|1:1|super\s*kopie", both):
+            return None
+        if re.search(r"airpods\s*pro\s*2\b|airpods\s*pro\s*2\.", t):
+            return "airpods-pro-2"
+        if re.search(r"airpods\s*pro\b(?!\s*[23])", t):
+            return "airpods-pro-1"
+        if re.search(r"airpods\s*4\b", t):
+            return "airpods-4-anc" if re.search(r"\banc\b|potla[cč]en", both) else "airpods-4"
+        if re.search(r"airpods\s*3\b", t):
+            return "airpods-3"
+        if re.search(r"wh-?1000\s*xm\s*5\b", t):
+            return "sony-wh1000xm5"
+        if re.search(r"wh-?1000\s*xm\s*4\b", t):
+            return "sony-wh1000xm4"
+        if re.search(r"wf-?1000\s*xm\s*5\b", t):
+            return "sony-wf1000xm5"
+        if re.search(r"galaxy\s*buds\s*3\s*pro\b", t):
+            return "galaxy-buds-3-pro"
+        if re.search(r"galaxy\s*buds\s*3\b(?!\s*pro)", t):
+            return "galaxy-buds-3"
+        if re.search(r"galaxy\s*buds\s*2\s*pro\b", t):
+            return "galaxy-buds-2-pro"
+        if re.search(r"hyperx\s*cloud\s*(?:iii|3)\b", t):
+            return "hyperx-cloud-3"
+        if re.search(r"hyperx\s*cloud\s*(?:ii|2)\b", t):
+            return "hyperx-cloud-2"
+        return None
+
+    if kind == "watch":
+        if re.search(r"apple\s*watch\s*ultra\s*2\b", t):
+            return "aw-ultra-2"
+        if re.search(r"apple\s*watch\s*ultra\b(?!\s*2)", t):
+            return "aw-ultra-1"
+        if re.search(r"apple\s*watch\s*se\s*(?:2|2022|2023|2024)\b", t):
+            return "aw-se-2"
+        m = re.search(r"apple\s*watch\s*(?:series\s*|s)?(7|8|9|10)\b", t)
+        if m:
+            return f"aw-s{m.group(1)}"
+        m = re.search(r"galaxy\s*watch\s*(4|5|6|7)\s*(classic|pro|ultra)?\b", t)
+        if m:
+            var = f"-{m.group(2)}" if m.group(2) else ""
+            return f"galaxy-watch-{m.group(1)}{var}"
+        m = re.search(r"garmin\s*fenix\s*(6|7)\s*(pro|x|s)?\b", t)
+        if m:
+            var = f"-{m.group(2)}" if m.group(2) else ""
+            return f"garmin-fenix-{m.group(1)}{var}"
+        return None
+
     return None
 
 
-# ---- comps ------------------------------------------------------------------
-def add_comp(comps: dict, key: str, item: dict) -> None:
+# ---- comps & quantile statistics --------------------------------------------
+def percentile(sorted_vals: list[int | float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = (len(sorted_vals) - 1) * q
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(sorted_vals[lo])
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+
+def add_comp(comps: dict, key: str, item: dict) -> bool:
+    """Add item to comps if it is clean and not an extreme price outlier."""
+    price = item.get("price")
+    if not price:
+        return False
+    if DAMAGE.search(item.get("title", "")) or DAMAGE.search(item.get("desc", "")):
+        return False
     lst = comps.setdefault(key, {})
-    lst[str(item["id"])] = [item["price"], int(now().timestamp())]
+    existing = [v[0] for k, v in lst.items() if k != str(item["id"])]
+    if len(existing) >= 6:
+        med = statistics.median(existing)
+        if price < 0.45 * med or price > 2.2 * med:
+            return False  # reject accessories / extreme outliers before polluting comps
+    lst[str(item["id"])] = [price, int(now().timestamp())]
+    return True
 
 
 def prune_comps(comps: dict) -> None:
     cutoff = int((now() - timedelta(days=COMPS_MAX_AGE_D)).timestamp())
     for key in list(comps):
         d = {k: v for k, v in comps[key].items() if v[1] >= cutoff}
+        if len(d) >= 6:
+            med = statistics.median(v[0] for v in d.values())
+            d = {k: v for k, v in d.items() if 0.45 * med <= v[0] <= 2.2 * med}
         if len(d) > COMPS_MAX_PER_KEY:
             d = dict(sorted(d.items(), key=lambda kv: kv[1][1])[-COMPS_MAX_PER_KEY:])
-        comps[key] = d
-        if not d:
+        if d:
+            comps[key] = d
+        else:
             del comps[key]
 
 
-def comp_stats(comps: dict, key: str, exclude_id: int) -> tuple[int, int] | None:
-    vals = [v[0] for k, v in comps.get(key, {}).items() if k != str(exclude_id)]
+def comp_stats(comps: dict, key: str, exclude_id: int) -> dict | None:
+    vals = sorted(v[0] for k, v in comps.get(key, {}).items() if k != str(exclude_id))
     if len(vals) < MIN_COMPS:
         return None
-    med = statistics.median(vals)
-    core = [v for v in vals if 0.5 * med <= v <= 1.8 * med]
+    med0 = statistics.median(vals)
+    core = sorted(v for v in vals if 0.50 * med0 <= v <= 1.80 * med0)
     if len(core) < MIN_COMPS:
         return None
-    return int(statistics.median(core)), len(core)
+    med = statistics.median(core)
+    p25 = percentile(core, EXIT_QUANTILE)
+    p75 = percentile(core, 0.75)
+    iqr_ratio = (p75 - p25) / med if med > 0 else 9.9
+    if iqr_ratio > MAX_IQR_RATIO:
+        return None  # mixed/noisy model -> do not trade
+    return {
+        "median": int(round(med)),
+        "p25": int(round(p25)),
+        "p75": int(round(p75)),
+        "iqr_ratio": round(iqr_ratio, 3),
+        "min": int(core[0]),
+        "second_min": int(core[1]) if len(core) >= 2 else int(core[0]),
+        "n": len(core),
+    }
 
 
 # ---- discord ----------------------------------------------------------------
 def discord(payload: dict) -> None:
     if DRY or not WEBHOOK:
-        print("[discord]", json.dumps(payload, ensure_ascii=False)[:600])
+        msg = json.dumps(payload, ensure_ascii=False)[:600]
+        print("[discord]", msg.encode("ascii", "replace").decode("ascii"))
         return
-    payload.setdefault("username", "Bazoš Sniper")
+    payload.setdefault("username", "Bazoš Sniper v2")
     for _ in range(4):
         try:
             r = requests.post(WEBHOOK, json=payload, timeout=20)
@@ -311,68 +585,227 @@ def detail(url: str) -> dict:
     if not m:
         return {"ok": True, "gone": r.status_code == 404}
     desc = html.unescape(re.sub("<[^>]+>", " ", m.group(1)))
-    return {"ok": True, "gone": False, "desc": re.sub(r"\s+", " ", desc).strip()}
+    has_phone = bool(re.search(r"zobraz\s*[čc][ií]slo|tel:", r.text, re.I))
+    return {
+        "ok": True,
+        "gone": False,
+        "desc": re.sub(r"\s+", " ", desc).strip(),
+        "has_phone": has_phone,
+    }
 
 
-# ---- core -------------------------------------------------------------------
+# ---- deal evaluation --------------------------------------------------------
+def evaluate_decision(item: dict, kind: str, comps: dict, detail_info: dict | None = None) -> dict:
+    """Pure decision engine (also used by unit/replay tests).
+
+    Returns {"ok": bool, "reason": str, ...}.
+    """
+    price = item.get("price")
+    if not price or price < MIN_ASK:
+        return {"ok": False, "reason": "price_low"}
+    if price > MAX_ASK:
+        return {"ok": False, "reason": "over_max_ask"}
+    key = model_key(kind, item.get("title", ""), item.get("desc", ""))
+    if not key:
+        return {"ok": False, "reason": "no_model_key"}
+    st = comp_stats(comps, key, item["id"])
+    if not st:
+        return {"ok": False, "reason": "weak_or_noisy_comps", "key": key}
+
+    ratio = price / st["median"]
+    if ratio > MAX_RATIO:
+        return {"ok": False, "reason": "above_max_ratio", "key": key, "ratio": ratio}
+    if ratio < MIN_RATIO:
+        return {"ok": False, "reason": "below_min_ratio_scam", "key": key, "ratio": ratio}
+    # Isolated extreme low outlier among many comps -> high scam/defect probability
+    if st["n"] >= 15 and price < st["second_min"] * 0.80:
+        return {"ok": False, "reason": "isolated_low_outlier", "key": key}
+
+    is_prague = bool(PRAGUE_LOC.search(item.get("loc", "")))
+    ship = SHIP_PRAGUE if is_prague else SHIP_COST
+    exit_price = st["p25"]
+    profit = exit_price * (1 - SELL_FEE) - price - ship
+    roi = profit / price if price > 0 else 0.0
+    if profit < MIN_PROFIT:
+        return {"ok": False, "reason": "low_profit", "key": key, "profit": int(profit)}
+    if roi < MIN_ROI:
+        return {"ok": False, "reason": "low_roi", "key": key, "roi": round(roi, 3)}
+
+    if detail_info is not None:
+        if detail_info.get("gone"):
+            return {"ok": False, "reason": "already_gone", "key": key}
+        desc = detail_info.get("desc", "") or item.get("desc", "")
+        full_text = f"{item.get('title', '')} {desc}"
+        if DAMAGE.search(full_text):
+            return {"ok": False, "reason": "damage_blocked", "key": key}
+        if SCAM_TEXT.search(full_text):
+            return {"ok": False, "reason": "scam_text_blocked", "key": key}
+        pickup = bool(PICKUP_ONLY.search(desc))
+        if pickup and not is_prague:
+            return {"ok": False, "reason": "pickup_outside_prague", "key": key}
+
+        scam_score = 0
+        if detail_info.get("has_phone") is False:
+            scam_score += 2
+        if len(desc.strip()) < 25 and price >= 1500:
+            scam_score += 1
+        if ratio < 0.58 and not is_prague:
+            scam_score += 1
+        if scam_score >= 2:
+            return {"ok": False, "reason": "scam_score_blocked", "key": key, "scam_score": scam_score}
+
+        return {
+            "ok": True,
+            "reason": "alert",
+            "key": key,
+            "stats": st,
+            "ratio": ratio,
+            "exit_price": exit_price,
+            "ship": ship,
+            "profit": int(round(profit)),
+            "roi": round(roi, 3),
+            "is_prague": is_prague,
+            "pickup_only": pickup,
+            "ships": bool(SHIPS.search(desc)),
+            "scam_score": scam_score,
+        }
+
+    return {"ok": True, "reason": "precheck_ok", "key": key, "stats": st, "profit": int(round(profit))}
+
+
 def evaluate(item: dict, kind: str, comps: dict, state: dict, trades: dict) -> None:
     key = model_key(kind, item["title"], item["desc"])
     if not key or not item["price"]:
         return
-    st = comp_stats(comps, key, item["id"])
+    pre = evaluate_decision(item, kind, comps, detail_info=None)
     add_comp(comps, key, item)
     state["stats"]["new_seen"] = state["stats"].get("new_seen", 0) + 1
-    if not st:
+    if not pre["ok"]:
+        r = pre["reason"]
+        if r in ("below_min_ratio_scam", "isolated_low_outlier"):
+            state["stats"]["scam_blocked"] = state["stats"].get("scam_blocked", 0) + 1
+        elif r == "over_max_ask":
+            state["stats"]["over_cap"] = state["stats"].get("over_cap", 0) + 1
         return
-    med, n = st
-    ratio = item["price"] / med
-    if ratio > MAX_RATIO:
-        return
-    if ratio < MIN_RATIO:
-        state["stats"]["too_cheap"] = state["stats"].get("too_cheap", 0) + 1
-        return
-    exit_price = med * EXIT_FACTOR
-    profit = exit_price * (1 - SELL_FEE) - item["price"] - SHIP_COST
-    if profit < MIN_PROFIT:
-        return
+
     sid = str(item["id"])
     if sid in trades:
         return
     d = detail(item["url"])
-    if d.get("gone"):
+    if not d.get("ok"):
         return
-    desc = d.get("desc", "") or item["desc"]
-    damage = DAMAGE.search(desc)
-    pickup = bool(PICKUP_ONLY.search(desc))
+    res = evaluate_decision(item, kind, comps, detail_info=d)
+    if not res["ok"]:
+        r = res["reason"]
+        if "damage" in r:
+            state["stats"]["damage_blocked"] = state["stats"].get("damage_blocked", 0) + 1
+        elif "scam" in r:
+            state["stats"]["scam_blocked"] = state["stats"].get("scam_blocked", 0) + 1
+        elif "pickup" in r:
+            state["stats"]["pickup_blocked"] = state["stats"].get("pickup_blocked", 0) + 1
+        return
+
+    st = res["stats"]
     flags = []
-    if damage:
-        flags.append(f"⚠️ možná vada: „{damage.group(0)}“")
-    if pickup:
-        flags.append("📍 jen osobní odběr")
-    elif SHIPS.search(desc):
+    if res["is_prague"]:
+        flags.append("🏙️ Praha (osobně = 0 riziko)")
+    elif res["ships"]:
         flags.append("📦 posílá zásilkou")
+    if res["pickup_only"]:
+        flags.append("📍 jen osobní odběr (Praha)")
+
     trades[sid] = {
-        "id": item["id"], "url": item["url"], "title": item["title"][:120],
-        "key": key, "ask": item["price"], "median": med, "n": n,
-        "profit": int(profit), "loc": item["loc"], "damage": bool(damage),
-        "pickup_only": pickup, "alert_ts": int(now().timestamp()),
-        "gone_ts": None, "checks": 0,
+        "v": SCHEMA_VERSION,
+        "id": item["id"],
+        "url": item["url"],
+        "title": item["title"][:120],
+        "key": key,
+        "ask": item["price"],
+        "median": st["median"],
+        "p25": st["p25"],
+        "iqr": st["iqr_ratio"],
+        "n": st["n"],
+        "profit": res["profit"],
+        "roi": res["roi"],
+        "loc": item["loc"],
+        "is_prague": res["is_prague"],
+        "damage": False,
+        "pickup_only": res["pickup_only"],
+        "alert_ts": int(now().timestamp()),
+        "gone_ts": None,
+        "checks": 0,
     }
     emb = {
         "title": item["title"][:200],
         "url": item["url"],
-        "color": 0x2ecc71 if not damage else 0xe67e22,
-        "description": (f"**{kc(item['price'])}** vs medián {kc(med)} "
-                        f"(n={n}) → **−{int(round((1 - ratio) * 100))} %**\n"
-                        f"Odhad zisku po poplatcích: **{kc(profit)}**\n"
-                        f"Model: `{key}` · {item['loc']}\n" + " · ".join(flags)),
-        "footer": {"text": "PAPÍROVÝ REŽIM – nic se nekupuje, jen se měří"},
+        "color": 0x2ecc71,
+        "description": (
+            f"**{kc(item['price'])}** vs P25 {kc(st['p25'])} / medián {kc(st['median'])} "
+            f"(n={st['n']}, IQR={int(st['iqr_ratio']*100)} %)\n"
+            f"Konzervativní zisk (exit P25 − 6 % − {res['ship']} Kč): "
+            f"**{kc(res['profit'])}** (ROI {int(res['roi']*100)} %)\n"
+            f"Model: `{key}` · {item['loc']}\n" + " · ".join(flags)
+        ),
+        "footer": {"text": f"PAPÍROVÝ REŽIM v2 · strop {kc(MAX_ASK)} · nic se nekupuje"},
         "timestamp": now().isoformat(),
     }
     if item.get("img"):
         emb["thumbnail"] = {"url": item["img"]}
     discord({"embeds": [emb]})
     state["stats"]["alerts"] = state["stats"].get("alerts", 0) + 1
+
+
+# ---- zero-capital Prague "Daruji / za odvoz" track --------------------------
+def is_good_free_item(item: dict) -> bool:
+    if "zdarma" not in item.get("price_raw", "").lower():
+        return False
+    if not PRAGUE_LOC.search(item.get("loc", "")):
+        return False
+    txt = f"{item.get('title', '')} {item.get('desc', '')}"
+    if FREE_BAD.search(txt):
+        return False
+    return bool(FREE_GOOD.search(txt))
+
+
+def scan_free_praha(free_log: dict, state: dict, seeding: bool) -> None:
+    if not ENABLE_FREE_PRAHA:
+        return
+    for sub in FREE_SUBS:
+        items = fetch_free_page(sub)
+        if items is None:
+            state["stats"]["errors"] = state["stats"].get("errors", 0) + 1
+            continue
+        for it in items:
+            sid = str(it["id"])
+            if sid in free_log:
+                continue
+            if not is_good_free_item(it):
+                continue
+            free_log[sid] = {
+                "id": it["id"],
+                "sub": sub,
+                "url": it["url"],
+                "title": it["title"][:120],
+                "loc": it["loc"],
+                "seen_ts": int(now().timestamp()),
+                "alerted": not seeding,
+            }
+            if not seeding:
+                emb = {
+                    "title": f"🆓 {it['title'][:190]}",
+                    "url": it["url"],
+                    "color": 0x9b59b6,
+                    "description": (
+                        f"**Zdarma (0 Kč kapitál)** · {it['loc']} · sekce `{sub}`\n"
+                        f"{it['desc'][:220]}"
+                    ),
+                    "footer": {"text": "NULOVÝ KAPITÁL · Praha Daruji / za odvoz"},
+                    "timestamp": now().isoformat(),
+                }
+                if it.get("img"):
+                    emb["thumbnail"] = {"url": it["img"]}
+                discord({"embeds": [emb]})
+                state["stats"]["free_alerts"] = state["stats"].get("free_alerts", 0) + 1
 
 
 def scan_category(sub: str, cat: str, kind: str, comps: dict, state: dict,
@@ -391,15 +824,14 @@ def scan_category(sub: str, cat: str, kind: str, comps: dict, state: dict,
             break
         for it in items:
             newest = max(newest, it["id"])
-            if it["id"] > last and not seeding:
+            if it["id"] > last and not seeding and last > 0:
                 evaluate(it, kind, comps, state, trades)
             else:
                 k = model_key(kind, it["title"], it["desc"])
                 if k and it["price"]:
                     add_comp(comps, k, it)
         nontop = [x["id"] for x in items if not x["top"]]
-        # TOP block comes first; stop once a whole page of normal ads is old
-        if not seeding and nontop and max(nontop) <= last:
+        if not seeding and last > 0 and nontop and max(nontop) <= last:
             break
         off += 40
     cs["last_id"] = newest
@@ -407,8 +839,12 @@ def scan_category(sub: str, cat: str, kind: str, comps: dict, state: dict,
 
 def track_trades(trades: dict, budget: int = 25) -> None:
     t_now = now().timestamp()
-    open_ = [t for t in trades.values()
-             if t["gone_ts"] is None and t_now - t["alert_ts"] < TRACK_DAYS * 86400]
+    open_ = [
+        t for t in trades.values()
+        if t.get("v", 1) == SCHEMA_VERSION
+        and t["gone_ts"] is None
+        and t_now - t["alert_ts"] < TRACK_DAYS * 86400
+    ]
     open_.sort(key=lambda t: t.get("last_check", 0))
     for t in open_[:budget]:
         d = detail(t["url"])
@@ -418,55 +854,103 @@ def track_trades(trades: dict, budget: int = 25) -> None:
             t["gone_ts"] = int(now().timestamp())
 
 
-def summary(trades: dict, state: dict, comps: dict) -> None:
+def summary(trades: dict, free_log: dict, state: dict, comps: dict) -> None:
     t_now = now().timestamp()
-    week = [t for t in trades.values() if t_now - t["alert_ts"] < 7 * 86400]
+    v2 = [t for t in trades.values() if t.get("v") == SCHEMA_VERSION]
+    week = [t for t in v2 if t_now - t["alert_ts"] < 7 * 86400]
     day = [t for t in week if t_now - t["alert_ts"] < 86400]
-    clean = [t for t in week if not t["damage"]]
-    gone24 = {t["id"] for t in week if t["gone_ts"] and t["gone_ts"] - t["alert_ts"] < 86400}
-    ships = [t for t in clean if not t["pickup_only"]]
-    pnl_all = sum(t["profit"] for t in clean)
-    pnl_ship = sum(t["profit"] for t in ships)
-    best = sorted(clean, key=lambda t: -t["profit"])[:5]
-    lines = [f"• [{t['title'][:60]}]({t['url']}) – {kc(t['ask'])}, zisk ~{kc(t['profit'])}"
-             + (" ✅ zmizel do 24 h" if t["id"] in gone24 else "") for t in best]
-    started = state.get("started_ts", t_now)
+    gone30m = {t["id"] for t in week if t["gone_ts"] and t["gone_ts"] - t["alert_ts"] <= 1800}
+    gone2h = {t["id"] for t in week if t["gone_ts"] and t["gone_ts"] - t["alert_ts"] <= 7200}
+    gone24 = {t["id"] for t in week if t["gone_ts"] and t["gone_ts"] - t["alert_ts"] <= 86400}
+    free_24h = [f for f in free_log.values() if f.get("alerted") and t_now - f["seen_ts"] < 86400]
+    pnl_week = sum(t["profit"] for t in week)
+    pnl_gone2h = sum(t["profit"] for t in week if t["id"] in gone2h)
+    best = sorted(week, key=lambda t: -t["profit"])[:5]
+    lines = []
+    for t in best:
+        if t["id"] in gone30m:
+            tag = " 🔥 zmizel ≤30 min"
+        elif t["id"] in gone2h:
+            tag = " ⚡ zmizel ≤2 h"
+        elif t["id"] in gone24:
+            tag = " ✅ zmizel ≤24 h"
+        else:
+            tag = " ⏳ visí"
+        lines.append(f"• [{t['title'][:55]}]({t['url']}) – {kc(t['ask'])}, zisk ~{kc(t['profit'])}{tag}")
+
+    started = state.get("v2_started_ts", t_now)
     days = int((t_now - started) // 86400) + 1
+    verdict = ""
+    if days >= 3:
+        rate_week = len(week) * 7.0 / max(days, 1)
+        if rate_week < 3.0:
+            verdict = "\n⚠️ **KILL SIGNÁL:** tempo pod 3 čistými obchody/týden → vypnout elektroniku (`ENABLE_DEALS=0`) a nechat jen bezkapitálovou cestu."
+        else:
+            verdict = f"\n✅ **Průběžně OK:** tempo ~{rate_week:.1f} čistých alertů/týden (hlídej podíl zmizelých ≤2 h)."
+
     emb = {
-        "title": f"📊 Bazoš Sniper – denní report (den {days} papírového testu)",
+        "title": f"📊 Bazoš Sniper v2 – denní report (den {days} nízkokapitálového testu)",
         "color": 0x3498db,
         "description": (
+            f"Strop nákupu: **{kc(MAX_ASK)}** · Exit: **P25** · Min. zisk: **{kc(MIN_PROFIT)}** (ROI ≥ {int(MIN_ROI*100)} %)\n"
             f"Alerty za 24 h: **{len(day)}** · za 7 dní: **{len(week)}**\n"
-            f"Bez známek vady (7 d): **{len(clean)}**, z toho posílá zásilkou: **{len(ships)}**\n"
-            f"Zmizelo do 24 h (zájem trhu): **{len(gone24)}/{len(week)}**\n"
-            f"Virtuální zisk 7 d (bez vad): **{kc(pnl_all)}** · jen se zásilkou: **{kc(pnl_ship)}**\n"
-            f"Nových inzerátů prověřeno celkem: {state['stats'].get('new_seen', 0)} · "
-            f"modelů: {len(comps)} · cenových záznamů: {sum(len(v) for v in comps.values())}\n\n"
-            + ("**Nejlepší příležitosti:**\n" + "\n".join(lines) if lines else "Zatím žádná příležitost.")
-            + "\n\nKritérium GO: ≥8 čistých alertů/týden se ziskem ≥1 500 Kč."),
+            f"🔥 **Zmizelo ≤30 min:** **{len(gone30m)}/{len(week)}** · "
+            f"⚡ **≤2 h (silný důkaz podhodnocení):** **{len(gone2h)}/{len(week)}** (zisk {kc(pnl_gone2h)})\n"
+            f"Zmizelo do 24 h: **{len(gone24)}/{len(week)}**\n"
+            f"Konzervativní virtuální zisk 7 d: **{kc(pnl_week)}**\n"
+            f"🆓 Praha Daruji/odvoz za 24 h: **{len(free_24h)}**\n"
+            f"Blokováno: vady {state['stats'].get('damage_blocked', 0)} · "
+            f"scam/extrém {state['stats'].get('scam_blocked', 0)} · "
+            f"nad strop {state['stats'].get('over_cap', 0)} · "
+            f"osobně mimo Prahu {state['stats'].get('pickup_blocked', 0)}\n"
+            f"Modely v databázi: {len(comps)} · záznamů: {sum(len(v) for v in comps.values())}\n\n"
+            + ("**Nejlepší čisté příležitosti (v2):**\n" + "\n".join(lines) if lines else "Zatím žádná čistá příležitost do 3 500 Kč.")
+            + "\n\nKritérium GO po 3–5 dnech: ≥3 čisté alerty/týden (≤3 500 Kč, zisk ≥450 Kč) a reálné mizení ≤2 h."
+            + verdict
+        ),
         "timestamp": now().isoformat(),
     }
     discord({"embeds": [emb]})
 
 
-def one_pass(comps, state, trades) -> None:
+def migrate_if_needed(state: dict, comps: dict) -> bool:
+    """When upgrading from v1 -> v2, reset polluted comps & re-seed cleanly."""
+    if state.get("schema_version") == SCHEMA_VERSION:
+        return False
+    comps.clear()
+    state["schema_version"] = SCHEMA_VERSION
+    state["seeded"] = False
+    state["cats"] = {}
+    state["stats"] = {}
+    state["v2_started_ts"] = int(now().timestamp())
+    return True
+
+
+def one_pass(comps: dict, state: dict, trades: dict, free_log: dict) -> None:
     seeding = not state.get("seeded")
-    for sub, cat, kind in CATEGORIES:
-        scan_category(sub, cat, kind, comps, state, trades, seeding)
+    if ENABLE_DEALS:
+        for sub, cat, kind in CATEGORIES:
+            scan_category(sub, cat, kind, comps, state, trades, seeding)
+    scan_free_praha(free_log, state, seeding)
     if seeding:
         state["seeded"] = True
-        state["started_ts"] = int(now().timestamp())
+        state["v2_started_ts"] = int(now().timestamp())
+        eligible = sum(1 for k in comps if comp_stats(comps, k, -1))
         discord({"embeds": [{
-            "title": "🟢 Bazoš Sniper spuštěn (papírový režim)",
+            "title": "🟢 Bazoš Sniper v2 spuštěn (nízký kapitál + Praha zdarma)",
             "color": 0x2ecc71,
-            "description": (f"Načteno {sum(len(v) for v in comps.values())} cenových záznamů "
-                            f"pro {len(comps)} modelů v {len(CATEGORIES)} rubrikách "
-                            "(iPhone, PS5/Switch/Steam Deck, MacBook, GPU, RAM, foťáky).\n"
-                            "Běží na GitHub Actions, PC nemusí být zapnuté.\n"
-                            "Každý alert = virtuální obchod. Denní report ve 20:00."),
+            "description": (
+                f"Čistá databáze v2: **{sum(len(v) for v in comps.values())}** záznamů, "
+                f"**{len(comps)}** přísných modelů (**{eligible}** splňuje n≥{MIN_COMPS} a IQR≤{int(MAX_IQR_RATIO*100)} %).\n"
+                f"Pravidla: nákup **≤ {kc(MAX_ASK)}**, exit = **P25**, zisk **≥ {kc(MIN_PROFIT)}** a ROI ≥ {int(MIN_ROI*100)} %.\n"
+                f"Tvrdý blok: vady, podvody, osobní odběr mimo Prahu, příslušenství a bundly.\n"
+                f"Navíc hlídám **Praha Daruji/za odvoz (0 Kč kapitál)**.\n"
+                "Denní report ve 20:00 s metrikou zmizení do 2 h."
+            ),
         }]})
     else:
-        track_trades(trades)
+        if ENABLE_DEALS:
+            track_trades(trades)
 
 
 def main() -> int:
@@ -476,25 +960,31 @@ def main() -> int:
     state.setdefault("stats", {})
     comps = load(COMPS_PATH, {})
     trades = load(TRADES_PATH, {})
+    free_log = load(FREE_PATH, {})
+
+    migrate_if_needed(state, comps)
+
     t_end = time.time() + LOOP_MINUTES * 60
     passes = 0
     while True:
-        one_pass(comps, state, trades)
+        one_pass(comps, state, trades, free_log)
         passes += 1
         prune_comps(comps)
         prague = now() + timedelta(hours=1)
         today = prague.strftime("%Y-%m-%d")
         if prague.hour >= 20 and state.get("last_report") != today and state.get("seeded"):
-            summary(trades, state, comps)
+            summary(trades, free_log, state, comps)
             state["last_report"] = today
         state["last_run"] = now().isoformat()
-        save(STATE_PATH, state)
-        save(COMPS_PATH, comps)
-        save(TRADES_PATH, trades)
+        if not DRY:
+            save(STATE_PATH, state)
+            save(COMPS_PATH, comps)
+            save(TRADES_PATH, trades)
+            save(FREE_PATH, free_log)
         if time.time() + POLL_SEC > t_end:
             break
         time.sleep(POLL_SEC)
-    print(f"passes={passes} comps_keys={len(comps)} trades={len(trades)} stats={state['stats']}")
+    print(f"passes={passes} comps_keys={len(comps)} trades={len(trades)} free={len(free_log)} stats={state['stats']}")
     return 0
 
 
