@@ -854,17 +854,21 @@ def track_trades(trades: dict, budget: int = 25) -> None:
             t["gone_ts"] = int(now().timestamp())
 
 
-def summary(trades: dict, free_log: dict, state: dict, comps: dict) -> None:
+def build_summary_embed(trades: dict, free_log: dict, state: dict, comps: dict) -> dict:
     t_now = now().timestamp()
     v2 = [t for t in trades.values() if t.get("v") == SCHEMA_VERSION]
     week = [t for t in v2 if t_now - t["alert_ts"] < 7 * 86400]
     day = [t for t in week if t_now - t["alert_ts"] < 86400]
     gone30m = {t["id"] for t in week if t["gone_ts"] and t["gone_ts"] - t["alert_ts"] <= 1800}
-    gone2h = {t["id"] for t in week if t["gone_ts"] and t["gone_ts"] - t["alert_ts"] <= 7200}
+    gone2h = {
+        t["id"] for t in week
+        if t["gone_ts"] and t["gone_ts"] - t["alert_ts"] <= 7200 and t.get("profit", 0) >= MIN_PROFIT
+    }
     gone24 = {t["id"] for t in week if t["gone_ts"] and t["gone_ts"] - t["alert_ts"] <= 86400}
     free_24h = [f for f in free_log.values() if f.get("alerted") and t_now - f["seen_ts"] < 86400]
     pnl_week = sum(t["profit"] for t in week)
     pnl_gone2h = sum(t["profit"] for t in week if t["id"] in gone2h)
+    eligible = sum(1 for k in comps if comp_stats(comps, k, -1))
     best = sorted(week, key=lambda t: -t["profit"])[:5]
     lines = []
     for t in best:
@@ -882,13 +886,20 @@ def summary(trades: dict, free_log: dict, state: dict, comps: dict) -> None:
     days = int((t_now - started) // 86400) + 1
     verdict = ""
     if days >= 3:
-        rate_week = len(week) * 7.0 / max(days, 1)
+        rate_week = len(gone2h) * 7.0 / max(days, 1)
         if rate_week < 3.0:
-            verdict = "\n⚠️ **KILL SIGNÁL:** tempo pod 3 čistými obchody/týden → vypnout elektroniku (`ENABLE_DEALS=0`) a nechat jen bezkapitálovou cestu."
+            verdict = (
+                f"\n⚠️ **KILL SIGNÁL:** tempo ověřených (zmizelo ≤2 h, zisk ≥{kc(MIN_PROFIT)}) "
+                f"je ~{rate_week:.1f}/týden (< 3/týden) → vypnout elektroniku (`ENABLE_DEALS=0`) "
+                "a nechat jen bezkapitálovou cestu."
+            )
         else:
-            verdict = f"\n✅ **Průběžně OK:** tempo ~{rate_week:.1f} čistých alertů/týden (hlídej podíl zmizelých ≤2 h)."
+            verdict = (
+                f"\n✅ **Průběžně OK:** tempo ověřených (zmizelo ≤2 h, zisk ≥{kc(MIN_PROFIT)}) "
+                f"je ~{rate_week:.1f}/týden (≥ 3/týden)."
+            )
 
-    emb = {
+    return {
         "title": f"📊 Bazoš Sniper v2 – denní report (den {days} nízkokapitálového testu)",
         "color": 0x3498db,
         "description": (
@@ -903,14 +914,19 @@ def summary(trades: dict, free_log: dict, state: dict, comps: dict) -> None:
             f"scam/extrém {state['stats'].get('scam_blocked', 0)} · "
             f"nad strop {state['stats'].get('over_cap', 0)} · "
             f"osobně mimo Prahu {state['stats'].get('pickup_blocked', 0)}\n"
-            f"Modely v databázi: {len(comps)} · záznamů: {sum(len(v) for v in comps.values())}\n\n"
+            f"Modely v databázi: {len(comps)} (**použitelných: {eligible}** s n≥{MIN_COMPS}, IQR≤{int(MAX_IQR_RATIO*100)} %) · "
+            f"záznamů: {sum(len(v) for v in comps.values())}\n\n"
             + ("**Nejlepší čisté příležitosti (v2):**\n" + "\n".join(lines) if lines else "Zatím žádná čistá příležitost do 3 500 Kč.")
-            + "\n\nKritérium GO po 3–5 dnech: ≥3 čisté alerty/týden (≤3 500 Kč, zisk ≥450 Kč) a reálné mizení ≤2 h."
+            + "\n\nKritérium GO po 3–5 dnech: ≥3 čisté alerty/týden (≤3 500 Kč, zisk ≥450 Kč, zmizelé ≤2 h)."
             + verdict
         ),
+        "footer": {"text": f"PAPÍROVÝ REŽIM v2 · strop {kc(MAX_ASK)} · nic se nekupuje"},
         "timestamp": now().isoformat(),
     }
-    discord({"embeds": [emb]})
+
+
+def summary(trades: dict, free_log: dict, state: dict, comps: dict) -> None:
+    discord({"embeds": [build_summary_embed(trades, free_log, state, comps)]})
 
 
 def migrate_if_needed(state: dict, comps: dict) -> bool:

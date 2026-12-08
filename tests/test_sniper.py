@@ -170,6 +170,39 @@ def test_free_praha_filter():
     assert not sniper.is_good_free_item(bad_city)
 
 
+def test_summary_kill_criterion_uses_gone2h():
+    t_now = int(sniper.now().timestamp())
+    state = {"v2_started_ts": t_now - 3 * 86400, "stats": {}}
+    comps = {"ddr4-2x8gb": {str(i): [p, t_now] for i, p in enumerate(
+        [1900, 2000, 2000, 2100, 2200, 2200, 2300, 2400, 2400, 2500]
+    )}}
+    # 5 hanging v2 alerts (gone_ts=None) MUST trigger KILL even though len(week)==5
+    hanging_trades = {
+        str(100 + i): {
+            "v": 2, "id": 100 + i, "url": f"https://pc.bazos.cz/inzerat/{100+i}/x.php",
+            "title": f"Visící inzerát {i}", "ask": 1200, "profit": 600,
+            "alert_ts": t_now - 10800, "gone_ts": None,
+        }
+        for i in range(5)
+    }
+    emb_kill = sniper.build_summary_embed(hanging_trades, {}, state, comps)
+    assert "KILL SIGNÁL" in emb_kill["description"], emb_kill["description"]
+    assert "použitelných: 1" in emb_kill["description"], emb_kill["description"]
+
+    # 3 alerts that disappeared within 2 h with profit >= MIN_PROFIT over 3 days -> rate 7.0/week -> OK
+    fast_trades = {
+        str(200 + i): {
+            "v": 2, "id": 200 + i, "url": f"https://pc.bazos.cz/inzerat/{200+i}/x.php",
+            "title": f"Rychlý deal {i}", "ask": 1200, "profit": 500,
+            "alert_ts": t_now - 10800, "gone_ts": t_now - 10800 + 1800,
+        }
+        for i in range(3)
+    }
+    emb_ok = sniper.build_summary_embed(fast_trades, {}, state, comps)
+    assert "Průběžně OK" in emb_ok["description"], emb_ok["description"]
+    assert "KILL SIGNÁL" not in emb_ok["description"], emb_ok["description"]
+
+
 if __name__ == "__main__":
     for fn in [
         test_model_key_strictness,
@@ -179,6 +212,7 @@ if __name__ == "__main__":
         test_replay_v1_alerts_even_without_price_cap,
         test_valid_low_cap_deal_passes_and_pickup_rules,
         test_free_praha_filter,
+        test_summary_kill_criterion_uses_gone2h,
     ]:
         fn()
         print("PASS:", fn.__name__)
