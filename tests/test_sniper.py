@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+FIX = ROOT / "tests" / "fixtures"  # frozen v1 snapshot (commit b5c0c6d); runtime data/ is wiped by v3 migration
 sys.path.insert(0, str(ROOT / "sniper"))
 
 import sniper  # noqa: E402
@@ -27,7 +28,8 @@ def test_model_key_strictness():
     assert sniper.model_key("ram", "Kingston Fury 2x8GB DDR4 3200MHz") == "ddr4-2x8gb"
     assert sniper.model_key("ram", "Kingston Fury 16GB DDR4 3200MHz") == "ddr4-1x16gb"
     assert sniper.model_key("ram", "Corsair 16GB DDR4 kit 2 moduly") is None
-    assert sniper.model_key("ram", "Samsung 16GB DDR4 SO-DIMM notebook") is None
+    assert sniper.model_key("ram", "Samsung 16GB DDR4 SO-DIMM") == "ddr4-sodimm-1x16gb"  # v3: SO-DIMM = own key
+    assert sniper.model_key("ram", "Notebook Lenovo 16GB DDR4") is None  # whole laptop
     assert sniper.model_key("ram", "HP 32GB DDR4 ECC RDIMM serverová") is None
 
     # Consoles reject accessories and multi-game bundles
@@ -78,8 +80,8 @@ def test_p25_and_iqr_guard():
 
 def test_replay_all_6_historical_v1_alerts_blocked():
     """All 6 false/over-cap v1 alerts from data/trades.json MUST be rejected by v2."""
-    trades = json.loads((ROOT / "data" / "trades.json").read_text(encoding="utf-8"))
-    comps = json.loads((ROOT / "data" / "comps.json").read_text(encoding="utf-8"))
+    trades = json.loads((FIX / "trades_2026-12-08.json").read_text(encoding="utf-8"))
+    comps = json.loads((FIX / "comps_2026-12-08.json").read_text(encoding="utf-8"))
     assert len(trades) == 6
     kind_map = {
         "iphone": "iphone",
@@ -101,7 +103,7 @@ def test_replay_v1_alerts_even_without_price_cap():
     orig_max = sniper.MAX_ASK
     try:
         sniper.MAX_ASK = 50000
-        comps = json.loads((ROOT / "data" / "comps.json").read_text(encoding="utf-8"))
+        comps = json.loads((FIX / "comps_2026-12-08.json").read_text(encoding="utf-8"))
         # 1) iPhone 17 PM "pozůstalost ze sbírky", email-only
         r1 = sniper.evaluate_decision(
             {"id": 227493772, "title": "Apple iPhone 17 Pro Max 256GB - nový, nerozbalený", "desc": "", "price": 20000, "loc": "Zlín"},

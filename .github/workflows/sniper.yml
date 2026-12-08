@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests
-      - name: Run sniper v2 loop (~55 min)
+      - name: Run sniper v3 loop (~55 min)
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           LOOP_MINUTES: "55"
@@ -37,6 +37,8 @@ jobs:
           MIN_COMPS: "10"
           MAX_IQR_RATIO: "0.45"
           EXIT_QUANTILE: "0.25"
+          RETAIL_CAP_MULT: "0.80"
+          SOLD_SAMPLE_BUDGET: "15"
           SEED_PAGES: "15"
           PASS_PAGES: "8"
         run: python sniper/sniper.py
@@ -45,7 +47,10 @@ jobs:
         run: |
           git config user.name "sniper-bot"
           git config user.email "sniper-bot@users.noreply.github.com"
-          git add data/*.json
+          # Only stage runtime state files; never overwrite data/retail.json or code
+          for f in data/state.json data/comps.json data/trades.json data/free.json; do
+            [ -f "$f" ] && git add "$f"
+          done
           git commit -m "state $(date -u +%FT%TZ)" || echo "no changes"
           for i in 1 2 3; do git pull --rebase -X theirs && git push && break; sleep 5; done
       - name: Chain next run
