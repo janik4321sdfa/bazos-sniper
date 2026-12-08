@@ -1,0 +1,44 @@
+name: Bazos Sniper
+
+on:
+  schedule:
+    - cron: "7 * * * *"      # backup start every hour
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sniper
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Run sniper loop (~55 min)
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          LOOP_MINUTES: "55"
+          POLL_SEC: "150"
+        run: python sniper/sniper.py
+      - name: Save state
+        if: always()
+        run: |
+          git config user.name "sniper-bot"
+          git config user.email "sniper-bot@users.noreply.github.com"
+          git add data/*.json
+          git commit -m "state $(date -u +%FT%TZ)" || echo "no changes"
+          for i in 1 2 3; do git pull --rebase -X theirs && git push && break; sleep 5; done
+      - name: Chain next run
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run sniper.yml -R ${{ github.repository }} || true
